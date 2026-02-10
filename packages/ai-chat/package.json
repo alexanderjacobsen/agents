@@ -1,6 +1,6 @@
 {
   "name": "@cloudflare/ai-chat",
-  "version": "0.0.6",
+  "version": "0.0.7",
   "description": "Cloudflare Agents (x) AI SDK Chat",
   "keywords": [
     "cloudflare",
@@ -19,14 +19,14 @@
     "url": "https://github.com/cloudflare/agents/issues"
   },
   "devDependencies": {
-    "@types/react": "^19.2.10",
-    "ai": "^6.0.64",
+    "@types/react": "^19.2.13",
+    "ai": "^6.0.77",
     "react": "^19.2.4",
     "vitest-browser-react": "^1.0.1",
     "zod": "^4.3.6"
   },
   "peerDependencies": {
-    "agents": "^0.3.10",
+    "agents": "^0.3.10 || ^0.4.0",
     "ai": "^6.0.0",
     "react": "^19.0.0",
     "zod": "^3.25.0 || ^4.0.0"
@@ -57,11 +57,8 @@
   "license": "MIT",
   "scripts": {
     "build": "tsx ./scripts/build.ts",
-    "check:test": "npm run check:test:workers && npm run check:test:react",
-    "check:test:react": "vitest -r src/react-tests --watch false",
-    "check:test:workers": "vitest -r src/tests --watch false",
-    "test": "npm run test:workers && npm run test:react",
-    "test:react": "vitest -r src/react-tests",
-    "test:workers": "vitest -r src/tests"
+    "test": "vitest --run",
+    "test:react": "vitest --project react",
+    "test:workers": "vitest --project workers"
   }
 }

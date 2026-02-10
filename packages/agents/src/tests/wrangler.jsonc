@@ -1,5 +1,5 @@
 {
-  "compatibility_date": "2025-04-17",
+  "compatibility_date": "2026-01-28",
   "compatibility_flags": [
     "nodejs_compat",
     // adding these flags since the vitest runner needs them
@@ -32,12 +32,20 @@
         "name": "TestOAuthAgent"
       },
       {
+        "class_name": "TestCustomOAuthAgent",
+        "name": "TestCustomOAuthAgent"
+      },
+      {
         "class_name": "TestMcpJurisdiction",
         "name": "TEST_MCP_JURISDICTION"
       },
       {
         "class_name": "TestDestroyScheduleAgent",
         "name": "TestDestroyScheduleAgent"
+      },
+      {
+        "class_name": "TestReadonlyAgent",
+        "name": "TestReadonlyAgent"
       },
       {
         "class_name": "TestScheduleAgent",
@@ -62,6 +70,14 @@
       {
         "class_name": "TestThrowingStateAgent",
         "name": "TestThrowingStateAgent"
+      },
+      {
+        "class_name": "TestPersistedStateAgent",
+        "name": "TestPersistedStateAgent"
+      },
+      {
+        "class_name": "TestBothHooksAgent",
+        "name": "TestBothHooksAgent"
       },
       {
         "class_name": "TestNoIdentityAgent",
@@ -99,14 +115,18 @@
         "TestUserNotificationAgent",
         "TestRaceAgent",
         "TestOAuthAgent",
+        "TestCustomOAuthAgent",
         "TestMcpJurisdiction",
         "TestDestroyScheduleAgent",
+        "TestReadonlyAgent",
         "TestScheduleAgent",
         "TestWorkflowAgent",
         "TestAddMcpServerAgent",
         "TestStateAgent",
         "TestStateAgentNoInitial",
         "TestThrowingStateAgent",
+        "TestPersistedStateAgent",
+        "TestBothHooksAgent",
         "TestNoIdentityAgent",
         "TestCallableAgent",
         "TestChildAgent"

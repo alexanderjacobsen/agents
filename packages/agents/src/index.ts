@@ -35,7 +35,10 @@ import type {
   WorkflowPage
 } from "./workflow-types";
 import { MCPConnectionState } from "./mcp/client-connection";
-import { DurableObjectOAuthClientProvider } from "./mcp/do-oauth-client-provider";
+import {
+  DurableObjectOAuthClientProvider,
+  type AgentMcpOAuthProvider
+} from "./mcp/do-oauth-client-provider";
 import type { TransportType } from "./mcp/types";
 import { genericObservability, type Observability } from "./observability";
 import { DisposableStore } from "./core/events";
@@ -149,8 +152,7 @@ export class SqlError extends Error {
 export function callable(metadata: CallableMetadata = {}) {
   return function callableDecorator<This, Args extends unknown[], Return>(
     target: (this: This, ...args: Args) => Return,
-    // biome-ignore lint/correctness/noUnusedFunctionParameters: later
-    context: ClassMethodDecoratorContext
+    _context: ClassMethodDecoratorContext
   ) {
     if (!callableMetadata.has(target)) {
       callableMetadata.set(target, metadata);
@@ -234,6 +236,11 @@ function getNextCronTime(cron: string) {
 }
 
 export type { TransportType } from "./mcp/types";
+export type {
+  AgentMcpOAuthProvider,
+  /** @deprecated Use {@link AgentMcpOAuthProvider} instead. */
+  AgentsOAuthProvider
+} from "./mcp/do-oauth-client-provider";
 
 /**
  * MCP Server state update message from server -> Client
@@ -271,6 +278,14 @@ export type MCPServer = {
 export type AddMcpServerOptions = {
   /** OAuth callback host (auto-derived from request if omitted) */
   callbackHost?: string;
+  /**
+   * Custom callback URL path — bypasses the default `/agents/{class}/{name}/callback` construction.
+   * Required when `sendIdentityOnConnect` is `false` to prevent leaking the instance name.
+   * When set, the callback URL becomes `{callbackHost}/{callbackPath}`.
+   * The developer must route this path to the agent instance via `getAgentByName`.
+   * Should be a plain path (e.g., `/mcp-callback`) — do not include query strings or fragments.
+   */
+  callbackPath?: string;
   /** Agents routing prefix (default: "agents") */
   agentsPrefix?: string;
   /** MCP client options */
@@ -288,6 +303,18 @@ const STATE_ROW_ID = "cf_state_row_id";
 const STATE_WAS_CHANGED = "cf_state_was_changed";
 
 const DEFAULT_STATE = {} as unknown;
+
+/**
+ * Internal key used to store the readonly flag in connection state.
+ * Prefixed with _cf_ to avoid collision with user state keys.
+ */
+const CF_READONLY_KEY = "_cf_readonly";
+
+/**
+ * Tracks which agent constructors have already emitted the onStateUpdate
+ * deprecation warning, so it fires at most once per class.
+ */
+const _onStateUpdateWarnedClasses = new WeakSet<Function>();
 
 /**
  * Default options for Agent configuration.
@@ -350,7 +377,7 @@ export function getCurrentAgent<
  * @returns A wrapped method that runs within the agent context
  */
 
-// biome-ignore lint/suspicious/noExplicitAny: I can't typescript
+// oxlint-disable-next-line @typescript-eslint/no-explicit-any -- generic callable constraint
 function withAgentContext<T extends (...args: any[]) => any>(
   method: T
 ): (
@@ -400,6 +427,27 @@ export class Agent<
   private _disposables = new DisposableStore();
   private _destroyed = false;
 
+  /**
+   * Stores raw state accessors for wrapped connections.
+   * Used by setConnectionReadonly/isConnectionReadonly to read/write the
+   * _cf_readonly flag without going through the user-facing state/setState.
+   */
+  private _rawStateAccessors = new WeakMap<
+    Connection,
+    {
+      getRaw: () => Record<string, unknown> | null;
+      setRaw: (state: unknown) => unknown;
+    }
+  >();
+
+  /**
+   * Cached persistence-hook dispatch mode, computed once in the constructor.
+   * - "new"  → call onStateChanged
+   * - "old"  → call onStateUpdate (deprecated)
+   * - "none" → neither hook is overridden, skip entirely
+   */
+  private _persistenceHookMode: "new" | "old" | "none" = "none";
+
   private _ParentClass: typeof Agent<Env, State> =
     Object.getPrototypeOf(this).constructor;
 
@@ -447,7 +495,7 @@ export class Agent<
         if (this.initialState !== DEFAULT_STATE) {
           this._state = this.initialState;
           // Persist the fixed state to prevent future parse errors
-          this.setState(this.initialState);
+          this._setStateInternal(this.initialState);
         } else {
           // No initialState defined - clear corrupted data to prevent infinite retry loop
           this.sql`DELETE FROM cf_agents_state WHERE id = ${STATE_ROW_ID}`;
@@ -467,7 +515,7 @@ export class Agent<
     }
     // initial state provided, so we set the state,
     // update db and return the initial state
-    this.setState(this.initialState);
+    this._setStateInternal(this.initialState);
     return this.initialState;
   }
 
@@ -650,6 +698,44 @@ export class Agent<
         this.observability?.emit(event);
       })
     );
+    // Compute persistence-hook dispatch mode once.
+    // Throws immediately if both hooks are overridden on the same class.
+    {
+      const proto = Object.getPrototypeOf(this);
+      const hasOwnNew = Object.prototype.hasOwnProperty.call(
+        proto,
+        "onStateChanged"
+      );
+      const hasOwnOld = Object.prototype.hasOwnProperty.call(
+        proto,
+        "onStateUpdate"
+      );
+
+      if (hasOwnNew && hasOwnOld) {
+        throw new Error(
+          `[Agent] Cannot override both onStateChanged and onStateUpdate. ` +
+            `Remove onStateUpdate — it has been renamed to onStateChanged.`
+        );
+      }
+
+      if (hasOwnOld) {
+        const ctor = this.constructor;
+        if (!_onStateUpdateWarnedClasses.has(ctor)) {
+          _onStateUpdateWarnedClasses.add(ctor);
+          console.warn(
+            `[Agent] onStateUpdate is deprecated. Rename to onStateChanged — the behavior is identical.`
+          );
+        }
+      }
+
+      const base = Agent.prototype;
+      if (proto.onStateChanged !== base.onStateChanged) {
+        this._persistenceHookMode = "new";
+      } else if (proto.onStateUpdate !== base.onStateUpdate) {
+        this._persistenceHookMode = "old";
+      }
+      // default "none" already set in field initializer
+    }
 
     const _onRequest = this.onRequest.bind(this);
     this.onRequest = (request: Request) => {
@@ -673,6 +759,7 @@ export class Agent<
 
     const _onMessage = this.onMessage.bind(this);
     this.onMessage = async (connection: Connection, message: WSMessage) => {
+      this._ensureConnectionWrapped(connection);
       return agentContext.run(
         { agent: this, connection, request: undefined, email: undefined },
         async () => {
@@ -692,7 +779,30 @@ export class Agent<
           }
 
           if (isStateUpdateMessage(parsed)) {
-            this._setStateInternal(parsed.state as State, connection);
+            // Check if connection is readonly
+            if (this.isConnectionReadonly(connection)) {
+              // Send error response back to the connection
+              connection.send(
+                JSON.stringify({
+                  type: MessageType.CF_AGENT_STATE_ERROR,
+                  error: "Connection is readonly"
+                })
+              );
+              return;
+            }
+            try {
+              this._setStateInternal(parsed.state as State, connection);
+            } catch (e) {
+              // validateStateChange (or another sync error) rejected the update.
+              // Log the full error server-side, send a generic message to the client.
+              console.error("[Agent] State update rejected:", e);
+              connection.send(
+                JSON.stringify({
+                  type: MessageType.CF_AGENT_STATE_ERROR,
+                  error: "State update rejected"
+                })
+              );
+            }
             return;
           }
 
@@ -792,11 +902,18 @@ export class Agent<
 
     const _onConnect = this.onConnect.bind(this);
     this.onConnect = (connection: Connection, ctx: ConnectionContext) => {
+      this._ensureConnectionWrapped(connection);
       // TODO: This is a hack to ensure the state is sent after the connection is established
       // must fix this
       return agentContext.run(
         { agent: this, connection, request: ctx.request, email: undefined },
         async () => {
+          // Check if connection should be readonly before sending any messages
+          // so that the flag is set before the client can respond
+          if (this.shouldConnectionBeReadonly(connection, ctx)) {
+            this.setConnectionReadonly(connection, true);
+          }
+
           // Send agent identity first so client knows which instance it's connected to
           // Can be disabled via static options for security-sensitive instance names
           if (this._resolvedOptions.sendIdentityOnConnect) {
@@ -962,11 +1079,11 @@ export class Agent<
                 },
                 this.ctx
               );
-              await this.onStateUpdate(nextState, source);
+              await this._callStatePersistenceHook(nextState, source);
             }
           );
         } catch (e) {
-          // onStateUpdate errors should not affect state or broadcasts
+          // onStateChanged/onStateUpdate errors should not affect state or broadcasts
           try {
             await this.onError(e);
           } catch {
@@ -980,9 +1097,165 @@ export class Agent<
   /**
    * Update the Agent's state
    * @param state New state to set
+   * @throws Error if called from a readonly connection context
    */
   setState(state: State): void {
+    // Check if the current context has a readonly connection
+    const store = agentContext.getStore();
+    if (store?.connection && this.isConnectionReadonly(store.connection)) {
+      throw new Error("Connection is readonly");
+    }
     this._setStateInternal(state, "server");
+  }
+
+  /**
+   * Wraps connection.state and connection.setState so that the internal
+   * _cf_readonly flag is hidden from user code and cannot be accidentally
+   * overwritten. Must be called before any user code sees the connection.
+   *
+   * Idempotent — safe to call multiple times on the same connection.
+   */
+  private _ensureConnectionWrapped(connection: Connection) {
+    if (this._rawStateAccessors.has(connection)) return;
+
+    // Determine whether `state` is an accessor (getter) or a data property.
+    // partyserver always defines `state` as a getter via Object.defineProperties,
+    // but we handle the data-property case to stay robust for hibernate: false
+    // and any future connection implementations.
+    const descriptor = Object.getOwnPropertyDescriptor(connection, "state");
+
+    let getRaw: () => Record<string, unknown> | null;
+    let setRaw: (state: unknown) => unknown;
+
+    if (descriptor?.get) {
+      // Accessor property — bind the original getter directly.
+      // The getter reads from the serialized WebSocket attachment, so it
+      // always returns the latest value even after setState updates it.
+      getRaw = descriptor.get.bind(connection) as () => Record<
+        string,
+        unknown
+      > | null;
+      setRaw = connection.setState.bind(connection);
+    } else {
+      // Data property — track raw state in a closure variable.
+      // Reading `connection.state` after our override would call our filtered
+      // getter (circular), so we snapshot the value here and keep it in sync.
+      let rawState = (connection.state ?? null) as Record<
+        string,
+        unknown
+      > | null;
+      getRaw = () => rawState;
+      setRaw = (state: unknown) => {
+        rawState = state as Record<string, unknown> | null;
+        return rawState;
+      };
+    }
+
+    this._rawStateAccessors.set(connection, { getRaw, setRaw });
+
+    const CF_KEY = CF_READONLY_KEY;
+
+    // Override state getter to hide the readonly flag from user code
+    Object.defineProperty(connection, "state", {
+      configurable: true,
+      enumerable: true,
+      get() {
+        const raw = getRaw();
+        if (raw != null && typeof raw === "object" && CF_KEY in raw) {
+          const { [CF_KEY]: _, ...userState } = raw;
+          return Object.keys(userState).length > 0 ? userState : null;
+        }
+        return raw;
+      }
+    });
+
+    // Override setState to preserve the readonly flag when user sets state
+    Object.defineProperty(connection, "setState", {
+      configurable: true,
+      writable: true,
+      value(stateOrFn: unknown | ((prev: unknown) => unknown)) {
+        const raw = getRaw();
+        const readonlyFlag =
+          raw != null && typeof raw === "object"
+            ? (raw as Record<string, unknown>)[CF_KEY]
+            : undefined;
+
+        let newUserState: unknown;
+        if (typeof stateOrFn === "function") {
+          // Pass only the user-visible state (without the readonly flag) to the callback
+          let userVisible: unknown = raw;
+          if (raw != null && typeof raw === "object" && CF_KEY in raw) {
+            const { [CF_KEY]: _, ...rest } = raw;
+            userVisible = Object.keys(rest).length > 0 ? rest : null;
+          }
+          newUserState = (stateOrFn as (prev: unknown) => unknown)(userVisible);
+        } else {
+          newUserState = stateOrFn;
+        }
+
+        // Merge back the readonly flag if it was set
+        if (readonlyFlag !== undefined) {
+          if (newUserState != null && typeof newUserState === "object") {
+            return setRaw({
+              ...(newUserState as Record<string, unknown>),
+              [CF_KEY]: readonlyFlag
+            });
+          }
+          // User set null — store just the flag
+          return setRaw({ [CF_KEY]: readonlyFlag });
+        }
+        return setRaw(newUserState);
+      }
+    });
+  }
+
+  /**
+   * Mark a connection as readonly or readwrite
+   * @param connection The connection to mark
+   * @param readonly Whether the connection should be readonly (default: true)
+   */
+  setConnectionReadonly(connection: Connection, readonly = true) {
+    this._ensureConnectionWrapped(connection);
+    const accessors = this._rawStateAccessors.get(connection)!;
+    const raw = (accessors.getRaw() as Record<string, unknown> | null) ?? {};
+    if (readonly) {
+      accessors.setRaw({ ...raw, [CF_READONLY_KEY]: true });
+    } else {
+      // Remove the key entirely instead of storing false — avoids dead keys
+      // accumulating in the connection attachment.
+      const { [CF_READONLY_KEY]: _, ...rest } = raw;
+      accessors.setRaw(Object.keys(rest).length > 0 ? rest : null);
+    }
+  }
+
+  /**
+   * Check if a connection is marked as readonly
+   * @param connection The connection to check
+   * @returns True if the connection is readonly
+   */
+  isConnectionReadonly(connection: Connection): boolean {
+    const accessors = this._rawStateAccessors.get(connection);
+    if (accessors) {
+      return !!(accessors.getRaw() as Record<string, unknown> | null)?.[
+        CF_READONLY_KEY
+      ];
+    }
+    // Connection hasn't been wrapped yet — the flag can't have been set via
+    // setConnectionReadonly (which always wraps first), so default to false.
+    return false;
+  }
+
+  /**
+   * Override this method to determine if a connection should be readonly on connect
+   * @param _connection The connection that is being established
+   * @param _ctx Connection context
+   * @returns True if the connection should be readonly
+   */
+  shouldConnectionBeReadonly(
+    _connection: Connection,
+    _ctx: ConnectionContext
+  ): boolean {
+    return false;
   }
 
   /**
@@ -991,19 +1264,57 @@ export class Agent<
    *
    * IMPORTANT: This hook must be synchronous.
    */
-  // biome-ignore lint/correctness/noUnusedFunctionParameters: overridden later
+  // oxlint-disable-next-line eslint(no-unused-vars) -- params used by subclass overrides
   validateStateChange(nextState: State, source: Connection | "server") {
     // override this to validate state updates
   }
 
   /**
-   * Called when the Agent's state is updated
+   * Called after the Agent's state has been persisted and broadcast to all clients.
+   * This is a notification hook — errors here are routed to onError and do not
+   * affect state persistence or client broadcasts.
+   *
    * @param state Updated state
    * @param source Source of the state update ("server" or a client connection)
    */
-  // biome-ignore lint/correctness/noUnusedFunctionParameters: overridden later
+  // oxlint-disable-next-line eslint(no-unused-vars) -- params used by subclass overrides
+  onStateChanged(state: State | undefined, source: Connection | "server") {
+    // override this to handle state updates after persist + broadcast
+  }
+
+  /**
+   * @deprecated Renamed to `onStateChanged` — the behavior is identical.
+   * `onStateUpdate` will be removed in the next major version.
+   *
+   * Called after the Agent's state has been persisted and broadcast to all clients.
+   * This is a server-side notification hook. For the client-side state callback,
+   * see the `onStateUpdate` option in `useAgent` / `AgentClient`.
+   *
+   * @param state Updated state
+   * @param source Source of the state update ("server" or a client connection)
+   */
+  // oxlint-disable-next-line eslint(no-unused-vars) -- params used by subclass overrides
   onStateUpdate(state: State | undefined, source: Connection | "server") {
-    // override this to handle state updates
+    // override this to handle state updates (deprecated — use onStateChanged)
+  }
+
+  /**
+   * Dispatch to the appropriate persistence hook based on the mode
+   * cached in the constructor. No prototype walks at call time.
+   */
+  private async _callStatePersistenceHook(
+    state: State | undefined,
+    source: Connection | "server"
+  ): Promise<void> {
+    switch (this._persistenceHookMode) {
+      case "new":
+        await this.onStateChanged(state, source);
+        break;
+      case "old":
+        await this.onStateUpdate(state, source);
+        break;
+      // "none": neither hook overridden — skip
+    }
   }
 
   /**
@@ -1155,11 +1466,11 @@ export class Agent<
 
         // Now, methodName is confirmed to be a custom method/function
         // Wrap the custom method with context
+        /* oxlint-disable @typescript-eslint/no-explicit-any -- dynamic method wrapping requires any */
         const wrappedFunction = withAgentContext(
-          // biome-ignore lint/suspicious/noExplicitAny: I can't typescript
           this[methodName as keyof this] as (...args: any[]) => any
-          // biome-ignore lint/suspicious/noExplicitAny: I can't typescript
         ) as any;
+        /* oxlint-enable @typescript-eslint/no-explicit-any */
 
         // if the method is callable, copy the metadata from the original method
         if (this._isCallable(methodName)) {
@@ -3048,12 +3359,15 @@ export class Agent<
         }
       | undefined;
 
+    let resolvedCallbackPath: string | undefined;
+
     if (
       typeof callbackHostOrOptions === "object" &&
       callbackHostOrOptions !== null
     ) {
       // New API: options object as third parameter
       resolvedCallbackHost = callbackHostOrOptions.callbackHost;
+      resolvedCallbackPath = callbackHostOrOptions.callbackPath;
       resolvedAgentsPrefix = callbackHostOrOptions.agentsPrefix ?? "agents";
       resolvedOptions = {
         client: callbackHostOrOptions.client,
@@ -3064,6 +3378,15 @@ export class Agent<
       resolvedCallbackHost = callbackHostOrOptions;
       resolvedAgentsPrefix = agentsPrefix ?? "agents";
       resolvedOptions = options;
+    }
+
+    // Enforce callbackPath when sendIdentityOnConnect is false
+    if (!this._resolvedOptions.sendIdentityOnConnect && !resolvedCallbackPath) {
+      throw new Error(
+        "callbackPath is required in addMcpServer options when sendIdentityOnConnect is false — " +
+          "the default callback URL would expose the instance name. " +
+          "Provide a callbackPath and route the callback request to this agent via getAgentByName."
+      );
     }
 
     // If callbackHost is not provided, derive it from the current request
@@ -3080,7 +3403,11 @@ export class Agent<
       resolvedCallbackHost = `${requestUrl.protocol}//${requestUrl.host}`;
     }
 
-    const callbackUrl = `${resolvedCallbackHost}/${resolvedAgentsPrefix}/${camelCaseToKebabCase(this._ParentClass.name)}/${this.name}/callback`;
+    // Build the callback URL: use callbackPath if provided, otherwise default to /agents/{class}/{name}/callback
+    const normalizedHost = resolvedCallbackHost.replace(/\/$/, "");
+    const callbackUrl = resolvedCallbackPath
+      ? `${normalizedHost}/${resolvedCallbackPath.replace(/^\//, "")}`
+      : `${normalizedHost}/${resolvedAgentsPrefix}/${camelCaseToKebabCase(this._ParentClass.name)}/${this.name}/callback`;
 
     // TODO: make zod/ai sdk more performant and remove this
     // Late initialization of jsonSchemaFn (needed for getAITools)
@@ -3088,11 +3415,7 @@ export class Agent<
 
     const id = nanoid(8);
 
-    const authProvider = new DurableObjectOAuthClientProvider(
-      this.ctx.storage,
-      this.name,
-      callbackUrl
-    );
+    const authProvider = this.createMcpOAuthProvider(callbackUrl);
     authProvider.serverId = id;
 
     // Use the transport type specified in options, or default to "auto"
@@ -3194,6 +3517,36 @@ export class Agent<
     }
 
     return mcpState;
+  }
+
+  /**
+   * Create the OAuth provider used when connecting to MCP servers that require authentication.
+   *
+   * Override this method in a subclass to supply a custom OAuth provider implementation,
+   * for example to use pre-registered client credentials, mTLS-based authentication,
+   * or any other OAuth flow beyond dynamic client registration.
+   *
+   * @example
+   * // Custom OAuth provider
+   * class MyAgent extends Agent {
+   *   createMcpOAuthProvider(callbackUrl: string): AgentMcpOAuthProvider {
+   *     return new MyCustomOAuthProvider(
+   *       this.ctx.storage,
+   *       this.name,
+   *       callbackUrl
+   *     );
+   *   }
+   * }
+   *
+   * @param callbackUrl The OAuth callback URL for the authorization flow
+   * @returns An {@link AgentMcpOAuthProvider} instance used by {@link addMcpServer}
+   */
+  createMcpOAuthProvider(callbackUrl: string): AgentMcpOAuthProvider {
+    return new DurableObjectOAuthClientProvider(
+      this.ctx.storage,
+      this.name,
+      callbackUrl
+    );
   }
 
   private broadcastMcpServers() {
@@ -3352,12 +3705,7 @@ export type AgentContext = DurableObjectState;
 /**
  * Configuration options for Agent routing
  */
-export type AgentOptions<Env> = PartyServerOptions<Env> & {
-  /**
-   * Whether to enable CORS for the Agent
-   */
-  cors?: boolean | HeadersInit | undefined;
-};
+export type AgentOptions<Env> = PartyServerOptions<Env>;
 
 /**
  * Route a request to the appropriate Agent
@@ -3371,56 +3719,10 @@ export async function routeAgentRequest<Env>(
   env: Env,
   options?: AgentOptions<Env>
 ) {
-  const corsHeaders =
-    options?.cors === true
-      ? {
-          "Access-Control-Allow-Credentials": "true",
-          "Access-Control-Allow-Methods": "GET, POST, HEAD, OPTIONS",
-          "Access-Control-Allow-Origin": "*",
-          "Access-Control-Max-Age": "86400"
-        }
-      : options?.cors;
-
-  if (request.method === "OPTIONS") {
-    if (corsHeaders) {
-      return new Response(null, {
-        headers: corsHeaders
-      });
-    }
-    console.warn(
-      "Received an OPTIONS request, but cors was not enabled. Pass `cors: true` or `cors: { ...custom cors headers }` to routeAgentRequest to enable CORS."
-    );
-  }
-
-  let response = await routePartykitRequest(
-    request,
-    env as Record<string, unknown>,
-    {
-      prefix: "agents",
-      ...(options as PartyServerOptions<Record<string, unknown>>)
-    }
-  );
-
-  if (
-    response &&
-    corsHeaders &&
-    request.headers.get("upgrade")?.toLowerCase() !== "websocket" &&
-    request.headers.get("Upgrade")?.toLowerCase() !== "websocket"
-  ) {
-    const newHeaders = new Headers(response.headers);
-
-    // Add CORS headers
-    for (const [key, value] of Object.entries(corsHeaders)) {
-      newHeaders.set(key, value);
-    }
-
-    response = new Response(response.body, {
-      status: response.status,
-      statusText: response.statusText,
-      headers: newHeaders
-    });
-  }
-  return response;
+  return routePartykitRequest(request, env as Record<string, unknown>, {
+    prefix: "agents",
+    ...(options as PartyServerOptions<Record<string, unknown>>)
+  });
 }
 
 // Email routing - deprecated resolver kept in root for upgrade discoverability

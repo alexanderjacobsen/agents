@@ -107,7 +107,7 @@ export class Codemode extends Agent<Env, State> {
     });
   }
 
-  async onStateUpdate(state: State, source: Connection | "server") {
+  async onStateChanged(state: State, source: Connection | "server") {
     if (source === "server") {
       return;
     }
@@ -132,6 +132,7 @@ export class Codemode extends Agent<Env, State> {
     this.tools = allTools;
 
     const { prompt, tools: wrappedTools } = await codemode({
+      model,
       prompt: `You are a helpful assistant that can do various tasks... 
 
 ${getSchedulePrompt({ date: new Date() })}

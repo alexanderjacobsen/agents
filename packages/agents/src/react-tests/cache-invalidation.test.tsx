@@ -14,7 +14,7 @@ import { getTestWorkerHost } from "./test-config";
 // Helper to generate cache keys the same way useAgent does internally
 const createCacheKey = _testUtils.createCacheKey;
 
-// biome-ignore lint/suspicious/noExplicitAny: Tests don't need strict typing
+// oxlint-disable-next-line @typescript-eslint/no-explicit-any -- tests don't need strict agent typing
 type TestAgent = ReturnType<typeof useAgent<any>>;
 
 afterEach(() => {
@@ -395,7 +395,7 @@ describe("Cache invalidation on disconnect", () => {
     it("should invalidate correct cache entry when name changes before disconnect", async () => {
       const { host, protocol } = getTestWorkerHost();
       let capturedAgent: TestAgent | null = null;
-      let setNameFn: ((name: string) => void) | null = null;
+      let _setNameFn: ((name: string) => void) | null = null;
 
       // Pre-populate cache entries for both names
       const cacheKeyName1 = createCacheKey(
@@ -433,7 +433,7 @@ describe("Cache invalidation on disconnect", () => {
               capturedAgent = agent;
             }}
             onNameChange={(setName) => {
-              setNameFn = setName;
+              _setNameFn = setName;
             }}
           />
         </SuspenseWrapper>
