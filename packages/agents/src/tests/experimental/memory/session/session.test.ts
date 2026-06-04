@@ -1264,6 +1264,112 @@ describe("Session.compact()", () => {
     expect(compactCalled).toBe(false);
   });
 
+  it("auto-compacts a tool-heavy history via createCompactFunction when a whole-prompt tokenCounter fires the trigger (regression: #1593)", async () => {
+    // Regression for #1593. The auto-compaction trigger fires (tokenCounter
+    // reports over threshold) but the bundled createCompactFunction must not
+    // silently no-op on a tool-heavy history. Before the fix, the boundary
+    // heuristic under-counted tool input/output, the tail budget covered the
+    // entire history (compressEnd <= compressStart), and `summarize` was never
+    // called — so the trigger re-fired every turn without ever shortening the
+    // history. The Session now flows its tokenCounter into the boundary logic
+    // via CompactContext, so the same authoritative number drives both the
+    // "should we compact?" and "what should we compact?" decisions.
+    let summarizeCalls = 0;
+    const messages: SessionMessage[] = [];
+    const compactions: StoredCompaction[] = [];
+    const storage: SessionProvider = {
+      getMessage: (id) => messages.find((m) => m.id === id) ?? null,
+      getHistory: () => messages,
+      getLatestLeaf: () => messages[messages.length - 1] ?? null,
+      getBranches: () => [],
+      getPathLength: () => messages.length,
+      appendMessage: (msg) => {
+        messages.push(msg);
+      },
+      updateMessage: () => {},
+      deleteMessages: () => {},
+      clearMessages: () => {},
+      addCompaction: (summary, fromMessageId, toMessageId) => {
+        const compaction = {
+          id: "c1",
+          summary,
+          fromMessageId,
+          toMessageId,
+          createdAt: ""
+        };
+        compactions.push(compaction);
+        return compaction;
+      },
+      getCompactions: () => compactions
+    };
+
+    // A whole-prompt counter — the natural shape a consumer has from
+    // `usage.inputTokens`: it returns a fixed model-reported total regardless
+    // of which messages it is handed. This both fires the trigger and, when
+    // invoked per-message inside the boundary walk, keeps the tail bounded.
+    const MODEL_REPORTED_TOKENS = 147_000;
+
+    const session = new Session(storage)
+      .onCompaction(
+        createCompactFunction({
+          summarize: async () => {
+            summarizeCalls++;
+            return "summary of the tool-heavy middle";
+          },
+          protectHead: 1,
+          minTailMessages: 1,
+          // Deliberately larger than the heuristic's view of the whole history,
+          // so the legacy chars/4 path would protect the entire tail and no-op.
+          tailTokenBudget: 80_000
+        })
+      )
+      .compactAfter(120_000, {
+        tokenCounter: () => MODEL_REPORTED_TOKENS
+      });
+
+    // A tool-heavy history: each assistant turn is a multi-KB tool call whose
+    // bulk is structured input/output, not text — the case the heuristic
+    // under-counts. `text` stays small.
+    messages.push({
+      id: "head",
+      role: "user",
+      parts: [{ type: "text", text: "build the thing" }]
+    });
+    for (let i = 0; i < 8; i++) {
+      messages.push({
+        id: `tool-${i}`,
+        role: "assistant",
+        parts: [
+          {
+            type: "tool-read_file",
+            toolCallId: `call-${i}`,
+            toolName: "read_file",
+            state: "output-available",
+            input: { path: `/repo/file-${i}.ts` },
+            output: "x".repeat(4000)
+          }
+        ]
+      } as SessionMessage);
+    }
+
+    // Confirm the precondition: the heuristic alone under-counts the tail badly
+    // enough that the configured tailTokenBudget would protect everything.
+    expect(estimateMessageTokens(messages.slice(1))).toBeLessThan(80_000);
+
+    // Appending a new user message runs the threshold check; the tokenCounter
+    // reports over budget, so onCompaction fires and must actually compact.
+    await session.appendMessage({
+      id: "turn-final",
+      role: "user",
+      parts: [{ type: "text", text: "and now this" }]
+    });
+
+    expect(summarizeCalls).toBe(1);
+    expect(compactions).toHaveLength(1);
+    expect(compactions[0].summary).toBe("summary of the tool-heavy middle");
+    expect(compactions[0].fromMessageId).toBe("tool-0");
+  });
+
   it("counts reasoning parts in message token estimates", () => {
     const withReasoning = estimateMessageTokens([
       {
